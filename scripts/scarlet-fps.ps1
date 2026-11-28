@@ -1,6 +1,10 @@
 param(
     [Parameter(Mandatory)][string]$Game,
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
+    # The size the title draws for: 'auto' (the default) your monitor's, as the nearest of 3840x2160,
+    # 2560x1440, 1920x1080 or 1280x720 not above it; 'console' the console's own 4K (the most work for the
+    # card: 2560x1440 inside on Series X); or one of those sizes. The title draws at 2/3 of it inside.
+    [ValidatePattern('^(auto|console|\d{3,5}x\d{3,5})$')][string]$Res = 'auto',
     [ValidateRange(0, 3)][int]$MipDrop = 1,
     [int]$CardBuffersMB = 1024,
     [int]$CardWindowsMB = 512,
@@ -8,6 +12,9 @@ param(
     [switch]$ProbeRays,
     [switch]$RayTracing,
     [switch]$Prewarm,
+    # Leave the title's saved settings alone. Unset: the screen size the title saved (settings.xml,
+    # resolutionFullscreen) is set to the size drawn for, so the interface is laid out for it.
+    [switch]$KeepSettings,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
     # (Port of Kemerd/VIctory-NVIDIA-RT 60368f8, GPL-3.0.) DLSS frame generation: frames shown for each
@@ -139,6 +146,79 @@ if ($ProbeRays -and -not $RayTracing) {
     $set.VICTORY_AMBIENT = '0.8'
     $set.VICTORY_AMBIENT_AIR = '1.5'
     $set.VICTORY_AMBIENT_SPECULAR = '1'   # reflections stand-in (from trustno1-coder/VIctory-NVIDIA)
+}
+# The display reported to the title (-Res): by default the monitor's, so a 1080p screen is not drawn for at 4K.
+$display = $Res
+if ($display -eq 'auto') {
+    $display = ''
+    $height = 0
+    try {
+        Add-Type -Namespace ScarletFps -Name Display -MemberDefinition @'
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public struct DEVMODE {
+    [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+    public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+    public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+    public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+    [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+    public short dmLogPixels;
+    public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+}
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern bool EnumDisplaySettings(string name, int mode, ref DEVMODE dm);
+'@
+        $dm = New-Object 'ScarletFps.Display+DEVMODE'
+        $dm.dmSize = [System.Runtime.InteropServices.Marshal]::SizeOf($dm)
+        # -1: the primary monitor's current mode, in real pixels (not scaled by Windows' text size).
+        if ([ScarletFps.Display]::EnumDisplaySettings($null, -1, [ref]$dm)) { $height = $dm.dmPelsHeight }
+    } catch {}
+    if ($height -le 0) {
+        try { $height = (Get-CimInstance Win32_VideoController | Measure-Object CurrentVerticalResolution -Maximum).Maximum } catch {}
+    }
+    if ($height -ge 2160) { $display = '3840x2160' }
+    elseif ($height -ge 1440) { $display = '2560x1440' }
+    elseif ($height -ge 1080) { $display = '1920x1080' }
+    elseif ($height -gt 0) { $display = '1280x720' }
+    if ($display) { Write-Host "Display reported to the title: $display (your monitor; -Res to change)" }
+} elseif ($display -eq 'console') {
+    $display = ''
+}
+if ($display) {
+    $set.VICTORY_DISPLAY_MODE = $display
+    # The output size the title draws for (VICTORY_OUTPUT, its own settings patched at load): the display mode
+    # alone changes nothing, the title keeps its 4K output (2560x1440 inside on Series X). Only the title's
+    # own modes take.
+    if ($display -in '1280x720', '1664x936', '1920x1080', '2560x1440', '3840x2160') { $set.VICTORY_OUTPUT = $display }
+    else { Write-Host "-Res $display is not one of the title's own sizes: only the display mode is changed" -ForegroundColor Yellow }
+}
+# The title lays its interface out for the screen size it saved in its settings (settings.xml,
+# resolutionFullscreen), not for the size it draws: saved at 4K by a first run, the interface comes out
+# twice as big at 1920x1080. That saved size is set to the size drawn for (the console's 4K without one);
+# the file is kept once as settings.xml.bak first. -KeepSettings leaves it alone.
+if (-not $KeepSettings) {
+    $want = if ($set.Contains('VICTORY_OUTPUT')) { $set.VICTORY_OUTPUT } else { '3840x2160' }
+    $w, $h = $want -split 'x'
+    $dataDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory\data' } else { '' }
+    if ($dataDir -and (Test-Path -LiteralPath $dataDir)) {
+        foreach ($titleDir in Get-ChildItem -LiteralPath $dataDir -Directory) {
+            $xml = Join-Path $titleDir.FullName 'storage\settings\settings.xml'
+            if (-not (Test-Path -LiteralPath $xml)) { continue }
+            try {
+                $text = [System.IO.File]::ReadAllText($xml)
+                $re = [regex]'(<resolutionFullscreen>\s*<width value=")(\d+)(" />\s*<height value=")(\d+)'
+                $m = $re.Match($text)
+                if (-not $m.Success -or ($m.Groups[2].Value -eq $w -and $m.Groups[4].Value -eq $h)) { continue }
+                $bak = "$xml.bak"
+                if (-not (Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $xml -Destination $bak }
+                $new = $text.Substring(0, $m.Index) + $m.Groups[1].Value + $w + $m.Groups[3].Value + $h +
+                    $text.Substring($m.Index + $m.Length)
+                [System.IO.File]::WriteAllText($xml, $new, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Host "Saved screen size $($m.Groups[2].Value)x$($m.Groups[4].Value) -> $want in $xml (-KeepSettings: leave it)"
+            } catch {
+                Write-Host "Could not set the saved screen size in ${xml}: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
+    }
 }
 if ($RayTracing) { $set.VICTORY_BVH_BUILDER = '1' }
 if ($AutoA -gt 0) { $set.VICTORY_AUTO_A = "$AutoA" }
